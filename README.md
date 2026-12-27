@@ -18,18 +18,24 @@ $S_c\subseteq c$: empty, the full cube, or a union of a few axis-parallel boxes.
 
 **Visibility.** A cell is visible if a ray starting inside it escapes, where its own occluder does not count:
 
-$$V(S)=\lbrace c\in C : \exists\, q\in\mathrm{int}(c),\ \omega\neq 0 \text{ with } \lbrace q+t\omega : t\ge 0\rbrace\cap(S\setminus S_c)=\emptyset\rbrace$$
+```math
+V(S)=\lbrace c\in C : \exists\, q\in\mathrm{int}(c),\ \omega\neq 0 \text{ with } \lbrace q+t\omega : t\ge 0\rbrace\cap(S\setminus S_c)=\emptyset\rbrace
+```
 
 **Dynamics.** Batches $R_1,R_2,\dots$ of cells change, giving $S_0,S_1,\dots$; almost all changes are removals. Shown
 cells cannot be taken back, so the set to maintain is
 
-$$A_0=V(S_0),\qquad A_t=(A_{t-1}\setminus R_t)\cup V(S_t).$$
+```math
+A_0=V(S_0),\qquad A_t=(A_{t-1}\setminus R_t)\cup V(S_t).
+```
 
 **Exposure.** Occluders are closed, so the free lines through a cell form an open set, and a visible cell is seen along a
 set of lines of positive measure. To measure it, draw a *family* $\varphi$: a dominant axis and sign, two slopes in
 $[-1,1]$ and an offset in $[0,1)^2$, all uniform. It stands for all integer translates of one line. Then
 
-$$\mu(c)=\Pr_\varphi[\text{some line of } \varphi \text{ reaches } c \text{ unblocked}],\qquad c\in V(S)\iff\mu(c)>0.$$
+```math
+\mu(c)=\Pr_\varphi[\text{some line of } \varphi \text{ reaches } c \text{ unblocked}],\qquad c\in V(S)\iff\mu(c)>0.
+```
 
 **Task.** Given $\varepsilon$ (here $10^{-3}$), maintain a set that
 
