@@ -1,4 +1,4 @@
-"""Times algorithms on the generated scenes and scores them against the reference."""
+"""Runs algorithms on the benchmark cases, times them and scores them against the reference."""
 import argparse
 import importlib
 import json
@@ -7,10 +7,12 @@ from pathlib import Path
 
 import numpy as np
 
+import report
 import scenes
 import scoring
 
 NAMES = ["frontier", "lines", "beams", "sweep", "resolve"]
+WARM_UP = "hull-4k/salvo"
 
 
 def load_algo(name):
@@ -29,72 +31,92 @@ def execute(Algo, scene, seed=0):
     seen, init = billed(algo.init)
     shown, born = seen.copy(), np.where(seen, 0, -1).astype(np.int32)
     masks, borns = [shown.copy()], [born.copy()]
-    ticks, flushes, clock = [], [], 0
+    steps, flushes, clock = [], [], 0
 
     def record(found):
-        found = found[~shown[found]]
+        found = np.unique(found[~shown[found]])
         shown[found], born[found] = True, clock
+        return len(found)
 
+    prompt = late = 0
     for salvo in scene.salvos:
         for cells, new_shapes in salvo:
             clock += 1
             found, ms = billed(algo.step, cells.copy(), new_shapes.copy())
             shown[cells], born[cells] = False, -1
-            record(found)
-            ticks.append(ms)
+            prompt += record(found)
+            steps.append(ms)
         if hasattr(algo, "flush"):
             found, ms = billed(algo.flush)
-            record(found)
+            late += record(found)
             flushes.append(ms)
         masks.append(shown.copy())
         borns.append(born.copy())
-    timing = dict(prepare_ms=prepare, init_ms=init, salvos_ms=sum(ticks) + sum(flushes), worst_tick_ms=max(ticks, default=0),
+    timing = dict(prepare_ms=prepare, init_ms=init, update_ms=sum(steps) + sum(flushes), worst_step_ms=max(steps, default=0),
                   worst_flush_ms=max(flushes, default=0), memory_mb=algo.memory() / 2**20)
-    return timing, masks, borns, getattr(algo, "witness", None)
+    return timing, dict(prompt=prompt, late=late), masks, borns, getattr(algo, "witness", None)
 
 
-def measure(Algo, scene, seed, repeat):
-    execute(Algo, scenes.load("small", salvos=1), seed)
-    runs = [execute(Algo, scene, seed) for _ in range(repeat)]
-    timing = sorted((run[0] for run in runs), key=lambda t: t["salvos_ms"])[repeat // 2]
-    return timing, *runs[-1][1:]
+def tally(rows):
+    """Sums the states of one run. Keys of missed and required are the exposure buckets."""
+    total = lambda key: {bucket: sum(row[key][bucket] for row in rows) for bucket, _, _ in scoring.BUCKETS}
+    return dict(missed=total("missed_by_mu"), required=total("required_by_mu"),
+                **{key: sum(row[key] for row in rows) for key in ("lasting", "lasting_missed", "brief", "brief_missed")},
+                unresolved=sum(row["unresolved"] + row["early"] for row in rows),
+                leaks=sum(row["proven_invisible"] for row in rows))
 
 
-def summary(rows):
-    total = lambda key, bucket: sum(row[key][bucket] for row in rows)
-    count = lambda *buckets: "/".join(str(sum(total(key, b) for b in buckets)) for key in ("missed_by_mu", "required_by_mu"))
-    return dict(clearly_visible=count("mu>=1e-2", "1e-3..1e-2"), faint=count("1e-4..1e-3"), marginal=count("<1e-4"),
-                unresolved=sum(r["unresolved"] + r["early"] for r in rows), leaks=sum(r["proven_invisible"] for r in rows))
+def add(a, b):
+    return {k: add(a[k], b[k]) if isinstance(a[k], dict) else a[k] + b[k] for k in a}
+
+
+def run(name, algos, seeds, scored=True, instance=0):
+    scene = scenes.load(name, instance)
+    truth = scoring.Truth(scene) if scored else None
+    out = dict(dims=scene.dims, shapes=len(scene.shapes), changes=scene.changes, algos={})
+    for algo in algos:
+        timings, total = [], None
+        for seed in range(seeds):
+            try:
+                timing, found, masks, borns, witness = execute(load_algo(algo), scene, seed)
+            except Exception as error:
+                print(f"{algo} failed on {name}: {error!r}")
+                break
+            timings.append(timing)
+            if truth:
+                found |= tally(scoring.score(scene, masks, borns, truth=truth, witness=witness))
+            total = add(total, found) if total else found
+        else:
+            out["algos"][algo] = {k: float(np.median([t[k] for t in timings])) for k in timings[0]} | total
+    return out
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("algo", nargs="*", help=f"default: {' '.join(NAMES)}")
-    parser.add_argument("--scene", action="append", choices=scenes.SIZES)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--repeat", type=int, default=3, help="timed runs; the median is reported")
-    parser.add_argument("--no-score", action="store_true")
-    parser.add_argument("--json", type=Path)
+    parser.add_argument("--suite", choices=["full", *scenes.SUITES], default="quick")
+    parser.add_argument("--case", default="*", help="pattern, for example 'rodan/*' or '*/doors'")
+    parser.add_argument("--seeds", type=int, default=3, help="runs per case; times are medians, misses are summed")
+    parser.add_argument("--instance", type=int, default=0, help="another number draws every case anew")
+    parser.add_argument("--no-score", action="store_true", help="only measure time")
+    parser.add_argument("--out", type=Path, help="JSON file; results it already holds are kept")
+    parser.add_argument("--report", type=Path, help="write the tables as Markdown")
     args = parser.parse_args()
-    out = {}
-    for name in args.scene or scenes.SIZES:
-        scene = scenes.load(name)
-        truth = None if args.no_score else scoring.Truth(scene)
-        print(f"\n{name} {'x'.join(map(str, scene.dims))}, {sum(len(c) for s in scene.salvos for c, _ in s)} cells removed")
-        print(f"{'':10}{'prepare':>8}{'init':>7}{'salvos':>8}{'tick':>7}{'flush':>7}{'MB':>6}  |"
-              f"{'mu>=1e-3':>12}{'1e-4..1e-3':>12}{'<1e-4':>12}{'unresolved':>11}{'leaks':>6}")
-        for algo in args.algo or NAMES:
-            t, masks, borns, witness = measure(load_algo(algo), scene, args.seed, args.repeat)
-            line = (f"{algo:10}{t['prepare_ms']:8.0f}{t['init_ms']:7.0f}{t['salvos_ms']:8.1f}{t['worst_tick_ms']:7.2f}"
-                    f"{t['worst_flush_ms']:7.1f}{t['memory_mb']:6.0f}  |")
-            out[f"{name}/{algo}"] = entry = dict(timing=t)
-            if truth:
-                entry["states"] = scoring.score(scene, masks, borns, truth=truth, witness=witness)
-                s = entry["score"] = summary(entry["states"])
-                line += (f"{s['clearly_visible']:>12}{s['faint']:>12}{s['marginal']:>12}{s['unresolved']:>11}{s['leaks']:>6}")
-            print(line, flush=True)
-    if args.json:
-        args.json.write_text(json.dumps(out, indent=1))
+    results = json.loads(args.out.read_text()) if args.out and args.out.exists() else {}
+    algos = args.algo or NAMES
+    for algo in algos:
+        execute(load_algo(algo), scenes.load(WARM_UP))
+    for name in scenes.names(args.suite, args.case):
+        todo = [algo for algo in algos if algo not in results.get(name, {"algos": {}})["algos"]]
+        if todo:
+            new = run(name, todo, args.seeds, not args.no_score, args.instance)
+            new["algos"] = results.get(name, new)["algos"] | new["algos"]
+            results[name] = new
+            if args.out:
+                args.out.write_text(json.dumps(results, indent=1))
+        report.show(name, results[name])
+    if args.report:
+        args.report.write_text(report.markdown(results))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import harness
+import report
 import reference
 import scenes
 import scoring
@@ -31,14 +32,8 @@ class Builder:
     def index(self, x, y, z):
         return x + self.dims[0] * (z + self.dims[2] * y)
 
-    def flat(self, volume):
-        return np.ascontiguousarray(volume.transpose(1, 2, 0)).ravel()
-
     def scene(self, *salvos):
-        batches = [[(np.array([self.index(*c) for c in tick], np.int64), np.array(list(tick.values()), np.uint8))
-                    for tick in salvo] for salvo in salvos]
-        grid = self.flat(self.grid)
-        return scenes.Scene("test", self.dims, SHAPES, grid, np.ones(len(grid), bool), batches)
+        return scenes.assemble("test", SHAPES, self.grid, salvos, scored=np.ones(self.grid.size, bool))
 
 
 def room(size=7):
@@ -50,7 +45,7 @@ def room(size=7):
 def interior(b):
     inside = np.zeros(b.dims, bool)
     inside[1:-1, 1:-1, 1:-1] = True
-    return b.flat(inside)
+    return scenes.flat(inside)
 
 
 def visible(scene, grid=None):
@@ -62,7 +57,7 @@ def volume(b, predicate):
     out = np.zeros(b.dims, bool)
     for c in itertools.product(*map(range, b.dims)):
         out[c] = predicate(*c)
-    return b.flat(out)
+    return scenes.flat(out)
 
 
 def on_surface(b):
@@ -214,7 +209,7 @@ TOLERATED = {"algos.lines": 2, "algos.beams": 2}  # these two have no bound near
 
 
 def judge(Algo, scene, families=20000):
-    _, masks, borns, witness = harness.execute(Algo, scene)
+    _, _, masks, borns, witness = harness.execute(Algo, scene)
     rows = scoring.score(scene, masks, borns, truth=scoring.Truth(scene, families, cache=False), witness=witness)
     for row in rows:
         assert row["missed_by_mu"]["mu>=1e-2"] == 0
@@ -289,3 +284,20 @@ def test_algo_random_scene_with_removals(Algo, seed):
     solid = rng.permutation(np.argwhere(b.grid))
     salvos = [[{tuple(c): EMPTY for c in solid[i * 15 + t * 5:i * 15 + t * 5 + 5]} for t in range(3)] + SETTLE for i in range(3)]
     judge(Algo, b.scene(*salvos))
+
+
+def entry(update_ms, missed=0, leaks=0):
+    return dict(update_ms=update_ms, worst_step_ms=1, worst_flush_ms=0, memory_mb=1, lasting=10**6, lasting_missed=missed,
+                brief=0, brief_missed=0, leaks=leaks, unresolved=0)
+
+
+def test_ranking_puts_leaky_and_incomplete_entries_last():
+    algos = dict(resolve=entry(100), good=entry(10), leaky=entry(1, leaks=1), blind=entry(1, missed=101), edge=entry(20, missed=100))
+    ranks = report.ranking({"a/salvo": dict(algos=algos), "b/salvo": dict(algos=algos)})
+    assert [r["algo"] for r in ranks if r["valid"]] == ["good", "edge", "resolve"]
+    assert ranks[0]["speedup"] == pytest.approx(10)
+
+
+def test_instances_differ_but_are_reproducible():
+    first, again, other = (scenes.load("hull-4k/salvo", instance) for instance in (0, 0, 1))
+    assert (first.shape_id == again.shape_id).all() and (first.shape_id != other.shape_id).any()

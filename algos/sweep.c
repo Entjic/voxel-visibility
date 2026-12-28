@@ -37,10 +37,10 @@ typedef struct {
     Fam *fam;
     long fams, famCap;
     uint8_t *ops;
-    uint16_t *blk;
+    uint32_t *blk;
     size_t opsLen, opsCap;
     W (*dict)[2];
-    int dictLen;
+    int dictLen, slots;
     int32_t *hash;
     int32_t *out;
     long outLen;
@@ -182,9 +182,10 @@ S *sweep_new(const int *dim, int shapes, const int *boxFrom, const double *boxes
     }
     for (int i = 0; i < s->n; i++)
         if (id[i]) setShape(s, i, id[i]);
-    s->hash = malloc(4 << 18);
-    memset(s->hash, 255, 4 << 18);
-    s->dict = malloc(16 << 16);
+    s->slots = 1 << 18;
+    s->hash = malloc(4l * s->slots);
+    memset(s->hash, 255, 4l * s->slots);
+    s->dict = malloc(8l * s->slots);
     return s;
 }
 
@@ -206,17 +207,27 @@ static int blocks(const S *s, int shape, const double *p, const double *d) {
     return 0;
 }
 
-static int dictionary(S *s, const W m[2]) {
+static uint32_t slotOf(const S *s, const W m[2]) {
     W h = (m[0] * 0x9E3779B97F4A7C15ull) ^ (m[1] * 0xC2B2AE3D27D4EB4Full);
-    for (uint32_t i = (h ^ h >> 29) & 0x3ffff;; i = (i + 1) & 0x3ffff) {
-        int e = s->hash[i];
-        if (e < 0) {
-            if (s->dictLen == 65536) return -1;
-            memcpy(s->dict[s->dictLen], m, 16);
-            return s->hash[i] = s->dictLen++;
-        }
-        if (s->dict[e][0] == m[0] && s->dict[e][1] == m[1]) return e;
+    uint32_t i = (h ^ h >> 29) & (s->slots - 1);
+    while (s->hash[i] >= 0 && memcmp(s->dict[s->hash[i]], m, 16)) i = (i + 1) & (s->slots - 1);
+    return i;
+}
+
+/* Index of the mask m; the table doubles once it is half full. */
+static int dictionary(S *s, const W m[2]) {
+    uint32_t i = slotOf(s, m);
+    if (s->hash[i] >= 0) return s->hash[i];
+    if (s->dictLen == s->slots / 2) {
+        s->slots *= 2;
+        s->hash = realloc(s->hash, 4l * s->slots);
+        memset(s->hash, 255, 4l * s->slots);
+        s->dict = realloc(s->dict, 8l * s->slots);
+        for (int e = 0; e < s->dictLen; e++) s->hash[slotOf(s, s->dict[e])] = e;
+        i = slotOf(s, m);
     }
+    memcpy(s->dict[s->dictLen], m, 16);
+    return s->hash[i] = s->dictLen++;
 }
 
 static int entry(S *s, const Axis *x, int code, const double *d, double pk, double pu, double pv) {
@@ -246,7 +257,7 @@ int sweep_add_family(S *s, int axis, int sign, double a, double b, double f, dou
     if (s->opsLen + 3 * x->K > s->opsCap) {
         s->opsCap = s->opsCap * 3 / 2 + 65536;
         s->ops = realloc(s->ops, s->opsCap);
-        s->blk = realloc(s->blk, 2 * s->opsCap);
+        s->blk = realloc(s->blk, 4 * s->opsCap);
     }
     Fam *q = &s->fam[s->fams];
     *q = (Fam){a, b, f, g, s->opsLen, axis, sign};
@@ -329,7 +340,7 @@ static inline __attribute__((always_inline)) void sweepT(S *s, const Fam *q, con
     const Axis *x = &s->ax[q->axis];
     const int K = x->K, V = x->V, U = x->U, sg = q->sign, stride = x->stride, du = su ? 1 : -1, dv = sv ? 1 : -1;
     const uint8_t *code = s->ops + q->ops;
-    const uint16_t *blk = s->blk + q->ops;
+    const uint32_t *blk = s->blk + q->ops;
     const int s0 = sg > 0 ? x->dk0 : K - 1 - x->dk1, s1 = sg > 0 ? x->dk1 : K - 1 - x->dk0;
     const int a0 = ifloor(q->f + q->a * s0), a1 = ifloor(q->f + q->a * (s1 + 1)), b0 = ifloor(q->g + q->b * s0),
               b1 = ifloor(q->g + q->b * (s1 + 1));
@@ -467,7 +478,7 @@ void sweep_truncate(S *s, long fams) {
         s->opsLen = s->opsCap = s->fam[fams].ops;
         s->fams = s->famCap = fams;
         s->ops = realloc(s->ops, s->opsLen);
-        s->blk = realloc(s->blk, 2 * s->opsLen);
+        s->blk = realloc(s->blk, 4 * s->opsLen);
         s->fam = realloc(s->fam, sizeof(Fam) * fams);
     }
 }
@@ -476,7 +487,7 @@ void sweep_stats(S *s, long *o) {
     o[0] = s->entries;
     o[3] = s->sweeps;
     o[4] = s->dictLen;
-    long mem = s->n + s->opsLen + 2 * s->opsLen + 16l * s->dictLen + sizeof(Fam) * s->fams + (4 << 18) + 8l * s->n;
+    long mem = s->n + s->opsLen + 4 * s->opsLen + 8l * s->slots + sizeof(Fam) * s->fams + 4l * s->slots + 8l * s->n;
     for (int a = 0; a < 3; a++) {
         Axis *x = &s->ax[a];
         mem += 8l * x->K * x->stride * 8 + x->K * x->V * x->U;

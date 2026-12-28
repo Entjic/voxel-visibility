@@ -67,6 +67,7 @@ typedef struct {
     float (*box)[6];
     int32_t *boxFirst;
     Trie t[4];
+    uint64_t rng;
     int nt, climb;
     Trie extra;
     long capLine, capCode; // extra: lines found by local search, one per family
@@ -74,12 +75,11 @@ typedef struct {
 } S;
 enum { SEEN = 1, FRESH = 2, WORK = 4 };
 
-static uint64_t rs;
-static double rnd(void) {
-    rs ^= rs << 13;
-    rs ^= rs >> 7;
-    rs ^= rs << 17;
-    return (rs >> 11) * 0x1p-53;
+static double rnd(S *s) {
+    s->rng ^= s->rng << 13;
+    s->rng ^= s->rng >> 7;
+    s->rng ^= s->rng << 17;
+    return (s->rng >> 11) * 0x1p-53;
 }
 
 static const uint8_t *cmpCodes;
@@ -224,16 +224,16 @@ static void sectors(S *s, Trie *t) {
 static void makeTrie(S *s, Trie *t, int m, uint64_t seed) {
     int dim[3] = {s->X, s->Y, s->Z};
     memset(t, 0, sizeof *t);
-    rs = seed * 0x9E3779B97F4A7C15ull + 88172645463325252ull;
-    for (int i = 0; i < 20; i++) rnd();
+    s->rng = seed * 0x9E3779B97F4A7C15ull + 88172645463325252ull;
+    for (int i = 0; i < 20; i++) rnd(s);
     long cc = 1 << 20;
     t->codes = malloc(cc);
     t->l = malloc(sizeof(Line) * 3 * m);
     t->nf = m;
     for (int i = 0; i < m; i++) {
         double q[4];
-        for (int j = 0; j < 4; j++) q[j] = rnd();
-        int o = (int)(rnd() * 6), a = o / 2, u = (a + 1) % 3, v = (a + 2) % 3;
+        for (int j = 0; j < 4; j++) q[j] = rnd(s);
+        int o = (int)(rnd(s) * 6), a = o / 2, u = (a + 1) % 3, v = (a + 2) % 3;
         double sg = o & 1 ? 1 : -1, su = 2 * q[0] - 1, sv = 2 * q[1] - 1;
         double tcut[4] = {0, 1, 1, 1};
         int nc = 1;
@@ -694,8 +694,8 @@ static int climb(S *s, int p) {
             Line l = b;
             if (n)
                 for (int i = 0; i < 3; i++) {
-                    l.d[i] += scale * (2 * rnd() - 1);
-                    l.o[i] += scale * (2 * rnd() - 1);
+                    l.d[i] += scale * (2 * rnd(s) - 1);
+                    l.o[i] += scale * (2 * rnd(s) - 1);
                 }
             float m = fmaxf(fabsf(l.d[0]), fmaxf(fabsf(l.d[1]), fabsf(l.d[2])));
             for (int i = 0; i < 3; i++) {

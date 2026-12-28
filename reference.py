@@ -2,6 +2,7 @@
 import ctypes
 import hashlib
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -11,19 +12,18 @@ CACHE = ROOT / "build" / "reference"
 SEED = 0x5EED0FACADE
 FAMILIES = 60000
 SEARCH_BUDGET = 200000
+POOL = ThreadPoolExecutor(os.cpu_count())
 
 
 def _library():
     lib = compiled("reference.c")
     array = lambda t: np.ctypeslib.ndpointer(t, flags="C")
     scene = [array(np.int32), array(np.uint8), array(np.int32), array(np.float64)]
-    u64, long, dbl, i32 = ctypes.c_uint64, ctypes.c_long, ctypes.c_double, ctypes.c_int
+    u64, long = ctypes.c_uint64, ctypes.c_long
     lib.expose.argtypes = scene + [u64, long, long, array(np.uint32)]
-    lib.one_family.argtypes = scene + [i32, i32, dbl, dbl, dbl, dbl, array(np.uint32)]
     lib.line_reaches.argtypes = scene + [long, array(np.float64)]
     lib.search.argtypes = scene + [long, u64, long, array(np.float64)]
     lib.expose.restype = lib.search.restype = long
-    lib.one_family.restype = None
     return lib
 
 
@@ -36,16 +36,15 @@ def pack(dims, shapes, grid):
     return np.array(dims, np.int32), np.ascontiguousarray(grid, np.uint8), first, boxes
 
 
-def expose(dims, shapes, grid, families, first=0, seed=SEED):
-    hits = np.zeros(len(grid), np.uint32)
-    LIB.expose(*pack(dims, shapes, grid), seed, first, families, hits)
-    return hits
+def expose(dims, shapes, grid, families, chunk=2000):
+    packed = pack(dims, shapes, grid)
 
+    def part(first):
+        hits = np.zeros(len(grid), np.uint32)
+        LIB.expose(*packed, SEED, first, min(chunk, families - first), hits)
+        return hits
 
-def one_family(dims, shapes, grid, axis, sign, su, sv, ou, ov):
-    hits = np.zeros(len(grid), np.uint32)
-    LIB.one_family(*pack(dims, shapes, grid), axis, sign, su, sv, ou, ov, hits)
-    return hits.astype(bool)
+    return sum(POOL.map(part, range(0, families, chunk)))
 
 
 def fingerprint(dims, shapes, grid):
@@ -68,14 +67,15 @@ def exposure(dims, shapes, grid, families=FAMILIES, cache=True):
     return hits
 
 
-def search(dims, shapes, grid, cells, budget=SEARCH_BUDGET, seed=SEED):
+def search(dims, shapes, grid, cells, budget=SEARCH_BUDGET):
     """bool per cell: a free line was found and re-cast from outside. False means unresolved, not invisible."""
     packed = pack(dims, shapes, grid)
-    found = np.zeros(len(cells), bool)
-    for i, cell in enumerate(map(int, cells)):
+
+    def free_line(cell):
         witness = np.zeros(6)
-        found[i] = LIB.search(*packed, cell, seed, budget, witness) < 0 and LIB.line_reaches(*packed, cell, witness)
-    return found
+        return LIB.search(*packed, cell, SEED, budget, witness) < 0 and bool(LIB.line_reaches(*packed, cell, witness))
+
+    return np.array(list(POOL.map(free_line, map(int, cells))), bool)
 
 
 def certifies(dims, shapes, grid, cell, witness):

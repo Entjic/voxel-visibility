@@ -172,14 +172,6 @@ long expose(const int *dim, const uint8_t *grid, const int *first, const double 
     return lines;
 }
 
-void one_family(const int *dim, const uint8_t *grid, const int *first, const double *box, int axis, int sign, double su,
-                double sv, double ou, double ov, uint32_t *hits) {
-    World w = world(dim, grid, first, box);
-    Tally t = {calloc((long)dim[0] * dim[1] * dim[2], 4), 1, hits};
-    cast_family(&w, axis, sign, su, sv, ou, ov, &t);
-    free(t.stamp);
-}
-
 typedef struct {
     long target;
     int seen;

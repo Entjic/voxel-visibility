@@ -1,7 +1,12 @@
-# Dynamic visibility from outside a voxel object
+# Voxel visibility challenge
 
-An object made of up to about 130,000 blocks stands in the open. Which of its blocks can be seen from somewhere outside?
-And when an explosion removes 200 of them, which blocks have just come into view?
+**Which blocks of an object can be seen from outside, and which come into view when it is blown apart?** An open benchmark:
+64 cases, a checker, and five algorithms to beat.
+
+## The problem
+
+An object made of up to half a million blocks stands in the open. Some of its blocks can be seen from somewhere outside,
+the rest are buried. When an explosion removes 200 blocks, which others have just come into view?
 
 The question comes from a multiplayer block game. Whatever the server sends, a client can record, so it should send only
 blocks that a player could see and leave the interior out. Two mistakes are possible, and they are not equally bad: showing
@@ -22,7 +27,7 @@ $S_c\subseteq c$: empty, the full cube, or a union of a few axis-parallel boxes.
 V(S)=\lbrace c\in C : \exists\, q\in\mathrm{int}(c),\ \omega\neq 0 \text{ with } \lbrace q+t\omega : t\ge 0\rbrace\cap(S\setminus S_c)=\emptyset\rbrace
 ```
 
-**Dynamics.** Batches $R_1,R_2,\dots$ of cells change, giving $S_0,S_1,\dots$; almost all changes are removals. Shown
+**Dynamics.** Batches $R_1,R_2,\dots$ of cells change, giving $S_0,S_1,\dots$; most changes are removals. Shown
 cells cannot be taken back, so the set to maintain is
 
 ```math
@@ -52,7 +57,88 @@ Three facts carry the algorithms:
   for $N=1.3\cdot10^5$, $T=1$, $\delta=0.01$.
 - **Removals are monotone.** They never block a line, so only lines through a removed cell can reveal anything new.
 
-## Algorithms
+## The challenge
+
+Maintain the visible set as fast as possible. An entry is **valid** if, over all cases,
+
+- no cell it shows is proven invisible, and
+- it misses at most 100 per million of the cells with $\mu\ge10^{-3}$ that are still visible at the end of a salvo.
+
+Valid entries are ranked by **speedup**: the time `resolve` needs for all updates of a case divided by the time the entry
+needs, as geometric mean over the 64 cases. Both are CPU time summed over all threads on the same machine, so more cores do
+not help. Preparation and the initial solve are reported but not ranked; together they should stay below ten seconds.
+
+Cells that come into view and disappear again within a salvo are counted separately and do not affect validity.
+By the definition above they belong in $A_t$; in practice nobody had time to look.
+
+### Leaderboard
+
+|  | algorithm | speedup | missed per million | brief ones missed | worst step | worst flush | peak memory | leaks | failed cases |
+| --- | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| 1 | [`frontier`](algos/frontier.py) | 44.1× | 0 | 9.6% | 110.3 ms | 1428.9 ms | 93 MB | 0 | 0 |
+| 2 | [`lines`](algos/lines.py) | 24.8× | 17 | 2.7% | 168.4 ms | 94.5 ms | 246 MB | 0 | 0 |
+| 3 | [`sweep`](algos/sweep.py) | 21.7× | 11 | 8.8% | 5.3 ms | 93.4 ms | 28 MB | 0 | 0 |
+| 4 | [`resolve`](algos/resolve.py) | 1.0× | 0 | 0.3% | 259.7 ms | 0.0 ms | 9 MB | 0 | 0 |
+| – | [`beams`](algos/beams.py) | 41.9× | 186 | 12.9% | 73.3 ms | 321.5 ms | 46 MB | 0 | 0 |
+
+Measured on an Apple M1 with three seeds per case. Per case, workload and object: [RESULTS.md](RESULTS.md). `beams` misses
+too much to be ranked. Of all cells shown in these runs, ten could be neither confirmed nor refuted.
+
+What there is to beat:
+
+- `frontier` breaks down on a thin wall around an empty inside. One small hole there makes almost every inner cell a
+  candidate: `shell/breach` takes it 7.3 s, `resolve` 1.2 s and `sweep` 7 ms.
+- `lines` is the fastest entry when cells vanish one by one, but placing cells is expensive: it is slower than `resolve` in 7 of
+  the 14 `repair` cases.
+- `sweep` has no bad case, and overtakes `frontier` on generated hulls from about 66,000 cells, but it is slow on small jobs.
+
+### Cases
+
+A case is an object and a workload, for example `rodan/salvo`.
+
+| objects | |
+|---|---|
+| `dark-apocalypse`, `ghost-leviathan`, `rodan`, `vine-ridden-golem` | machines built by players, 12,000 to 129,000 cells, up to 100 block shapes |
+| `hull-*` | generated machines with decks and compartments, 4,000 to 524,000 cells |
+| `solid`, `shell` | nothing but cubes; a thin wall around an almost empty inside |
+| `foam`, `rubble` | random cubes; random unions of boxes |
+| `louvres` | nested walls of slats, seen through only at grazing angles |
+| `shafts`, `maze` | chambers behind long one-cell shafts; winding corridors, where most candidates are hidden |
+
+| workloads | |
+|---|---|
+| `salvo` | six salvos of 96 explosions, spread over eight steps each |
+| `burst` | one explosion that removes a large part at once |
+| `breach` | twelve single cells, far apart |
+| `drill` | tunnels that advance one cell per step |
+| `decay` | random cells vanish, mostly deep inside |
+| `doors` | openings that close again after a few steps |
+| `repair` | explosions, after which most cells are put back |
+
+The player-built objects are included with their builders' permission; explosions and everything else are drawn from a
+seed. `--instance 7` draws them anew. Submissions are ranked on an instance chosen after they arrive, so tuning to the
+published cases does not pay.
+
+### Submitting
+
+1. Add `algos/<name>.py` with a class `Algo`, plus sources in any language `native.py` can be taught to build:
+
+   ```python
+   Algo(dims, shapes, shape_id, seed)   # shape_id[x + X * (z + Z * y)] indexes shapes, a list of box lists
+   init()                               # bool per cell: visible at the start
+   step(cells, new_shapes)              # applies one batch, returns the cells that came into view
+   flush()                              # optional, after each salvo: finishes deferred work
+   memory()                             # bytes
+   witness(cell)                        # optional: (x, y, z, dx, dy, dz), a free line leaving the cell
+   ```
+
+   Shape 0 is empty and shape 1 the full cube. `witness` is not timed; it settles cells the checker cannot confirm itself.
+2. Add the name to `NAMES` in `harness.py` and run `python -m pytest`, which tries it on small scenes with known answers.
+3. Run `python harness.py <name> resolve --suite full --out results.json --report results.md`.
+4. Open a pull request with the leaderboard row you got, your CPU, and a paragraph on the idea. Exact and approximate
+   methods are both welcome, and so are cases that break an existing entry.
+
+## Algorithms so far
 
 | | idea |
 |---|---|
@@ -64,68 +150,29 @@ Three facts carry the algorithms:
 
 The first four do a cheap pass in every step and a thorough one (`flush`) after each salvo.
 
-## Results
-
-Apple M1, one thread, `python harness.py --seed 1 --repeat 5`. Scenes are generated compartmented hulls, about 55% full
-cubes and 8% partial shapes, hit by six salvos of 96 explosions spread over ten steps each. CPU time in ms, `salvos` being
-the sum over all six.
-
-| scene | | init | salvos | worst step | worst flush | memory | missed, $\mu\ge10^{-3}$ | missed, $10^{-4}\le\mu<10^{-3}$ |
-|---|---|--:|--:|--:|--:|--:|--:|--:|
-| 23×23×23 | `frontier` | 2 | **19** | 1.3 | 3 | 7 MB | **0** | 8.7% |
-| 4,613 removed | `lines` | 91 | 104 | 0.9 | 22 | 20 MB | 2 | 10.9% |
-| | `beams` | 5 | 51 | 1.4 | 8 | 3 MB | **0** | 16.9% |
-| | `sweep` | 49 | 80 | 0.4 | 12 | 3 MB | **0** | 10.0% |
-| | `resolve` | 291 | 901 | 15.4 | – | 0.3 MB | **0** | 5.5% |
-| 45×32×35 | `frontier` | 9 | **128** | 1.9 | 19 | 13 MB | **0** | 10.6% |
-| 9,284 removed | `lines` | 239 | 132 | 1.0 | 22 | 48 MB | **0** | 14.7% |
-| | `beams` | 14 | 209 | 2.9 | 28 | 7 MB | 9 | 20.5% |
-| | `sweep` | 100 | **128** | 0.7 | 21 | 4 MB | 2 | 15.5% |
-| | `resolve` | 815 | 2488 | 51.8 | – | 1 MB | **0** | 4.5% |
-| 67×41×47 | `frontier` | 73 | 269 | 3.0 | 43 | 27 MB | **0** | 11.8% |
-| 10,724 removed | `lines` | 595 | 217 | 3.2 | 32 | 91 MB | 2 | 12.1% |
-| | `beams` | 60 | 331 | 6.8 | 38 | 14 MB | 33 | 21.5% |
-| | `sweep` | 237 | **190** | 1.5 | 32 | 6 MB | 8 | 13.3% |
-| | `resolve` | 1587 | 4786 | 89.6 | – | 3 MB | **0** | 3.7% |
-
-Misses are summed over the initial state and the six states after a salvo, so one cell can count up to seven times. The
-number of cells to find at $\mu\ge10^{-3}$ is 19,024, 56,444 and 103,821. For every cell shown, a free line was found.
-
-- `frontier` is the only incremental method that found everything above $\varepsilon$. `sweep` is faster on the largest
-  scene, at the price of a few misses.
-- `sweep`, with $m=8192$, sits just at the edge of the sampling bound. `lines` can lose cells behind a small hole in a
-  large wall, because the memory limit discards the lines that would have found it.
-- Below $10^{-4}$ all methods miss roughly a third to three quarters of the cells.
-- The scenes contain removals only. Placed blocks are covered by small tests, not by this benchmark.
-
 ## Running it
 
-Needs Python 3, NumPy, pytest and a C compiler (Clang or GCC; set `CC` to choose). Kernels are compiled on first use.
+Needs Python 3.10, NumPy, pytest and a C compiler (Clang or GCC; set `CC` to choose). Kernels are compiled on first use.
 
 ```sh
 pip install -r requirements.txt
-python harness.py                               # everything; about 15 minutes, mostly scoring
-python harness.py frontier sweep --scene small
 python -m pytest
+python harness.py                                  # quick suite, all algorithms
+python harness.py frontier --case 'maze/*' --suite full
+python harness.py --suite full --out results.json  # takes a good hour; can be interrupted and resumed
 ```
 
-A new algorithm is a file `algos/<name>.py` with a class `Algo`:
-
-```python
-Algo(dims, shapes, shape_id, seed)   # shape_id[x + X * (z + Z * y)] indexes shapes, a list of box lists
-init()                               # bool per cell: visible at the start
-step(cells, new_shapes)              # applies one batch, returns the cells that came into view
-flush()                              # optional: finishes deferred work
-memory()                             # bytes
-```
-
-[`reference.c`](reference.c) is a plain ray caster that shares no code with the algorithms. [`scoring.py`](scoring.py)
-checks each cell shown against it. If the reference has not seen the cell, a targeted search looks for a free line, and a
-flood fill tries to prove that none exists.
+The checker, [`reference.c`](reference.c), is a plain ray caster that shares no code with the algorithms. It estimates $\mu$
+from 60,000 random families. If an algorithm shows a cell the reference has not seen, a targeted search looks for a free line
+and a flood fill tries to prove that none exists. Cells that neither can settle are listed as unresolved.
 
 ## Open questions
 
 - Is there an exact algorithm that is fast enough? All of these sample lines somewhere and can miss a cell of tiny exposure.
 - `lines` does at most one full solve of work over any sequence of removals, but only with unlimited memory. Can the bound
   be kept without storing every line?
-- Can the bitmap parallelism of `sweep` be combined with the pruning of `frontier`?
+- Can the bitmap parallelism of `sweep` be combined with the pruning of `frontier`? No entry is best everywhere.
+
+## License
+
+[MIT](LICENSE)
